@@ -4,6 +4,7 @@ streamlit
 openai
 python-dotenv
 requests
+tavily-python>=0.7,<1.0
 cohere>=5,<6
 
 # Local sentence-transformer embeddings; this also installs its model dependencies.
@@ -36,5 +37,5 @@ mcp>=2.0,<3.0
 
 # Draw verified financial text over generated infographic backgrounds.
 pillow
-
-# python -m streamlit run stock_rag_chatbot.py --server.fileWatcherType none
+python -m streamlit run stock_rag_chatbot.py --server.fileWatcherType none
+# 

@@ -33,16 +33,22 @@ class EquityLensState(TypedDict, total=False):
     use_rag: bool
     use_yahoo_finance: bool
     use_zerodha: bool
+    use_web_research: bool
     classification_reason: str
     classification_error: str | None
     rag_result: dict[str, Any]
     yahoo_result: dict[str, Any]
     document_evidence: list[dict[str, Any]]
+    rag_quarterly_evidence_available: bool
+    rag_quarterly_limitation: str | None
     market_data: dict[str, Any]
     zerodha_result: dict[str, Any]
     portfolio_data: dict[str, Any]
     zerodha_error: str | None
     zerodha_auth_status: str
+    web_research_result: dict[str, Any]
+    web_evidence: list[dict[str, Any]]
+    web_requirement_assessment: dict[str, dict[str, Any]]
 
 
 class SqliteCheckpointResource:
@@ -105,23 +111,23 @@ def _history_for_answer(messages: list[AnyMessage], question: str) -> list[dict[
 
 
 def route_by_intent(state: EquityLensState) -> str:
-    """Choose one of the seven supported source combinations."""
+    """Choose a stable route name for the selected source combinations."""
 
     use_rag = state.get("use_rag") is True
     use_yahoo_finance = state.get("use_yahoo_finance") is True
     use_zerodha = state.get("use_zerodha") is True
-    if use_rag and use_yahoo_finance and use_zerodha:
-        return "rag_yahoo_zerodha"
-    if use_rag and use_yahoo_finance:
-        return "both"
-    if use_rag and use_zerodha:
-        return "rag_zerodha"
-    if use_yahoo_finance and use_zerodha:
-        return "yahoo_zerodha"
-    if use_zerodha:
-        return "zerodha"
-    if use_yahoo_finance:
-        return "yahoo"
+    use_web = state.get("use_web_research") is True
+    names = []
+    if use_rag: names.append("rag")
+    if use_yahoo_finance: names.append("yahoo")
+    if use_zerodha: names.append("zerodha")
+    if use_web: names.append("web")
+    if names == ["rag", "yahoo"]: return "both"
+    if names == ["rag"]: return "rag"
+    if names == ["yahoo"]: return "yahoo"
+    if names == ["zerodha"]: return "zerodha"
+    if names == ["web"]: return "web"
+    if names: return "_".join(names)
     return "rag"
 
 
@@ -144,6 +150,7 @@ def build_equitylens_graph(
     rag_graph_builder: Callable[..., Any],
     yahoo_graph_builder: Callable[[], Any],
     zerodha_graph_builder: Callable[[], Any] | None = None,
+    web_research_graph_builder: Callable[..., Any] | None = None,
 ):
     """Build the parent graph that classifies and coordinates three source subgraphs."""
 
@@ -166,16 +173,22 @@ def build_equitylens_graph(
             "use_rag": True,
             "use_yahoo_finance": False,
             "use_zerodha": False,
+            "use_web_research": False,
             "classification_reason": "",
             "classification_error": None,
             "rag_result": {},
             "yahoo_result": {},
             "document_evidence": [],
+            "rag_quarterly_evidence_available": False,
+            "rag_quarterly_limitation": None,
             "market_data": {},
             "zerodha_result": {},
             "portfolio_data": {},
             "zerodha_error": None,
             "zerodha_auth_status": "not_requested",
+            "web_research_result": {},
+            "web_evidence": [],
+            "web_requirement_assessment": {},
         }
 
     def validation_node(state: EquityLensState) -> dict[str, Any]:
@@ -224,13 +237,14 @@ def build_equitylens_graph(
             normalized_sources = list(dict.fromkeys(
                 str(source).strip().lower()
                 for source in sources
-                if str(source).strip().lower() in {"rag", "yahoo", "zerodha"}
+                if str(source).strip().lower() in {"rag", "yahoo", "zerodha", "web"}
             ))
             if not normalized_sources:
                 raise ValueError("The classifier returned no supported sources.")
             use_rag = "rag" in normalized_sources
             use_yahoo_finance = "yahoo" in normalized_sources
             use_zerodha = "zerodha" in normalized_sources
+            use_web_research = "web" in normalized_sources
             return {
                 "company_name": str(classification.get("company_name") or "").strip(),
                 "ticker": str(classification.get("ticker") or "").strip(),
@@ -238,6 +252,7 @@ def build_equitylens_graph(
                 "use_rag": use_rag,
                 "use_yahoo_finance": use_yahoo_finance,
                 "use_zerodha": use_zerodha,
+                "use_web_research": use_web_research,
                 "classification_reason": str(classification.get("classification_reason") or "").strip(),
                 "classification_error": None,
             }
@@ -250,6 +265,7 @@ def build_equitylens_graph(
                 "use_rag": True,
                 "use_yahoo_finance": False,
                 "use_zerodha": False,
+                "use_web_research": False,
                 "classification_reason": "Intent classification failed; safely routing to RAG.",
                 "classification_error": f"{type(error).__name__}: {error}",
             }
@@ -281,6 +297,8 @@ def build_equitylens_graph(
         return {
             "rag_result": raw_result,
             "document_evidence": raw_result.get("document_evidence") or [],
+            "rag_quarterly_evidence_available": raw_result.get("quarterly_evidence_available", False),
+            "rag_quarterly_limitation": raw_result.get("quarterly_limitation"),
         }
 
     def run_yahoo_subgraph(state: EquityLensState) -> dict[str, Any]:
@@ -326,6 +344,25 @@ def build_equitylens_graph(
             "zerodha_auth_status": zerodha_result.get("zerodha_auth_status", "disconnected"),
         }
 
+    def run_web_research_subgraph(state: EquityLensState) -> dict[str, Any]:
+        if web_research_graph_builder is None:
+            from web_research_graph import build_web_research_graph
+            graph = build_web_research_graph(model_provider=model_provider, config=config)
+        else:
+            graph = web_research_graph_builder()
+        result = dict(graph.invoke({
+            "question": state.get("question", ""),
+            "company_name": state.get("company_name", ""),
+            "ticker": state.get("ticker", ""),
+            "max_iterations": getattr(config, "tavily_max_iterations", 3),
+        }))
+        evidence = result.get("evidence") or []
+        return {
+            "web_research_result": result,
+            "web_evidence": evidence,
+            "web_requirement_assessment": result.get("requirement_assessment") or {},
+        }
+
     def rag_processing_node(state: EquityLensState) -> dict[str, Any]:
         return run_rag_subgraph(state)
 
@@ -334,6 +371,9 @@ def build_equitylens_graph(
 
     def zerodha_processing_node(state: EquityLensState) -> dict[str, Any]:
         return run_zerodha_subgraph(state)
+
+    def web_processing_node(state: EquityLensState) -> dict[str, Any]:
+        return run_web_research_subgraph(state)
 
     def parallel_dispatch_node(_: EquityLensState) -> dict[str, Any]:
         # Two outgoing edges below start both source branches in the same graph step.
@@ -347,6 +387,9 @@ def build_equitylens_graph(
 
     def zerodha_parallel_node(state: EquityLensState) -> dict[str, Any]:
         return run_zerodha_subgraph(state)
+
+    def web_parallel_node(state: EquityLensState) -> dict[str, Any]:
+        return run_web_research_subgraph(state)
 
     def rag_yahoo_dispatch_node(_: EquityLensState) -> dict[str, Any]:
         return {}
@@ -369,6 +412,8 @@ def build_equitylens_graph(
         market_data = state.get("market_data") or {}
         zerodha_result = state.get("zerodha_result") or {}
         portfolio_data = state.get("portfolio_data") or {}
+        web_result = state.get("web_research_result") or {}
+        web_evidence = state.get("web_evidence") or []
         sources: list[dict[str, Any]] = []
         source_status: list[str] = []
         if state.get("use_rag"):
@@ -380,6 +425,10 @@ def build_equitylens_graph(
                 )
             elif not document_evidence:
                 source_status.append("No relevant official NSE/BSE document evidence was retrieved.")
+            if any(marker in state.get("question", "").lower() for marker in ("quarterly", "financial results", "earnings release")) and not state.get("rag_quarterly_evidence_available"):
+                source_status.append(
+                    str(state.get("rag_quarterly_limitation") or "No quarterly NSE/BSE filing evidence was retrieved; annual filings are supplementary only.")
+                )
         if state.get("use_yahoo_finance"):
             sources.extend(yahoo_result.get("sources") or [])
             if yahoo_result.get("is_error") or not market_data:
@@ -401,6 +450,18 @@ def build_equitylens_graph(
                 )
             elif not portfolio_data:
                 source_status.append("Zerodha was selected but returned no portfolio fields.")
+        if state.get("use_web_research"):
+            sources.extend(web_result.get("sources") or [])
+            if web_result.get("is_error"):
+                source_status.append(
+                    "Tavily web research failed: "
+                    + str(web_result.get("error_message") or "unknown error")
+                )
+            elif not web_evidence:
+                source_status.append("Tavily returned no usable web evidence.")
+            for requirement, assessment in (state.get("web_requirement_assessment") or {}).items():
+                if assessment and not assessment.get("satisfied"):
+                    source_status.append(f"Web research requirement not satisfied ({requirement}): {assessment.get('reason', 'missing evidence')}.")
 
         is_special_rag_request = is_image_generation_request(
             state.get("question", "")
@@ -418,7 +479,7 @@ def build_equitylens_graph(
             answer = financial_analysis_runner(
                 state.get("question", ""),
                 history,
-                document_evidence if state.get("use_rag") else [],
+                (document_evidence if state.get("use_rag") else []) + (web_evidence if state.get("use_web_research") else []),
                 synthesis_market_data if state.get("use_yahoo_finance") or portfolio_data else {},
                 source_status,
                 config,
@@ -432,7 +493,7 @@ def build_equitylens_graph(
             )
         selected_source_count = int(bool(state.get("use_rag"))) + int(
             bool(state.get("use_yahoo_finance"))
-        ) + int(bool(state.get("use_zerodha")))
+        ) + int(bool(state.get("use_zerodha"))) + int(bool(state.get("use_web_research")))
         failed_source_count = len(source_status)
         all_sources_failed = (
             selected_source_count > 0 and failed_source_count == selected_source_count
@@ -488,10 +549,12 @@ def build_equitylens_graph(
     builder.add_node("rag_processing_node", rag_processing_node)
     builder.add_node("yahoo_processing_node", yahoo_processing_node)
     builder.add_node("zerodha_processing_node", zerodha_processing_node)
+    builder.add_node("web_processing_node", web_processing_node)
     builder.add_node("parallel_dispatch_node", parallel_dispatch_node)
     builder.add_node("rag_parallel_node", rag_parallel_node)
     builder.add_node("yahoo_parallel_node", yahoo_parallel_node)
     builder.add_node("zerodha_parallel_node", zerodha_parallel_node)
+    builder.add_node("web_parallel_node", web_parallel_node)
     builder.add_node("rag_yahoo_dispatch_node", rag_yahoo_dispatch_node)
     builder.add_node("rag_zerodha_dispatch_node", rag_zerodha_dispatch_node)
     builder.add_node("yahoo_zerodha_dispatch_node", yahoo_zerodha_dispatch_node)
@@ -518,16 +581,25 @@ def build_equitylens_graph(
             "rag": "rag_processing_node",
             "yahoo": "yahoo_processing_node",
             "zerodha": "zerodha_processing_node",
+            "web": "web_processing_node",
             "both": "rag_yahoo_dispatch_node",
             "rag_yahoo": "rag_yahoo_dispatch_node",
             "rag_zerodha": "rag_zerodha_dispatch_node",
             "yahoo_zerodha": "yahoo_zerodha_dispatch_node",
             "rag_yahoo_zerodha": "rag_yahoo_zerodha_dispatch_node",
+            "rag_web": "rag_web_dispatch_node",
+            "yahoo_web": "yahoo_web_dispatch_node",
+            "zerodha_web": "zerodha_web_dispatch_node",
+            "rag_yahoo_web": "rag_yahoo_web_dispatch_node",
+            "rag_zerodha_web": "rag_zerodha_web_dispatch_node",
+            "yahoo_zerodha_web": "yahoo_zerodha_web_dispatch_node",
+            "rag_yahoo_zerodha_web": "rag_yahoo_zerodha_web_dispatch_node",
         },
     )
     builder.add_edge("rag_processing_node", "financial_synthesis_node")
     builder.add_edge("yahoo_processing_node", "financial_synthesis_node")
     builder.add_edge("zerodha_processing_node", "financial_synthesis_node")
+    builder.add_edge("web_processing_node", "financial_synthesis_node")
     builder.add_edge("rag_yahoo_dispatch_node", "rag_parallel_node")
     builder.add_edge("rag_yahoo_dispatch_node", "yahoo_parallel_node")
     builder.add_edge(["rag_parallel_node", "yahoo_parallel_node"], "financial_synthesis_node")
@@ -544,6 +616,19 @@ def build_equitylens_graph(
         ["rag_parallel_node", "yahoo_parallel_node", "zerodha_parallel_node"],
         "financial_synthesis_node",
     )
+    for name, nodes in {
+        "rag_web_dispatch_node": ["rag_parallel_node", "web_parallel_node"],
+        "yahoo_web_dispatch_node": ["yahoo_parallel_node", "web_parallel_node"],
+        "zerodha_web_dispatch_node": ["zerodha_parallel_node", "web_parallel_node"],
+        "rag_yahoo_web_dispatch_node": ["rag_parallel_node", "yahoo_parallel_node", "web_parallel_node"],
+        "rag_zerodha_web_dispatch_node": ["rag_parallel_node", "zerodha_parallel_node", "web_parallel_node"],
+        "yahoo_zerodha_web_dispatch_node": ["yahoo_parallel_node", "zerodha_parallel_node", "web_parallel_node"],
+        "rag_yahoo_zerodha_web_dispatch_node": ["rag_parallel_node", "yahoo_parallel_node", "zerodha_parallel_node", "web_parallel_node"],
+    }.items():
+        builder.add_node(name, parallel_dispatch_node)
+        builder.add_edge(name, nodes[0])
+        for node in nodes[1:]: builder.add_edge(name, node)
+        builder.add_edge(nodes, "financial_synthesis_node")
     builder.add_edge("financial_synthesis_node", "response_node")
     builder.add_edge("response_node", "conversation_update_node")
     builder.add_edge("conversation_update_node", END)

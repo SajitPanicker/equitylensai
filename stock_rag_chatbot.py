@@ -121,6 +121,11 @@ class AppConfig:
     rag_final_k: int | None = None
     cohere_api_key: str = ""
     cohere_rerank_model: str = "rerank-v5.0-fast"
+    tavily_api_key: str = ""
+    tavily_search_depth: str = "advanced"
+    tavily_max_results: int = 5
+    tavily_max_iterations: int = 3
+    tavily_freshness_days: int = 90
 
 
 @dataclass
@@ -197,6 +202,11 @@ def load_configuration() -> AppConfig:
         cohere_rerank_model=os.getenv(
             "COHERE_RERANK_MODEL", "rerank-v5.0-fast"
         ).strip(),
+        tavily_api_key=os.getenv("TAVILY_API_KEY", "").strip(),
+        tavily_search_depth=os.getenv("TAVILY_SEARCH_DEPTH", "advanced").strip().lower(),
+        tavily_max_results=int(os.getenv("TAVILY_MAX_RESULTS", "5")),
+        tavily_max_iterations=int(os.getenv("TAVILY_MAX_ITERATIONS", "3")),
+        tavily_freshness_days=int(os.getenv("TAVILY_FRESHNESS_DAYS", "90")),
     )
 
     # A search cannot retrieve zero results, so require at least one.
@@ -206,6 +216,14 @@ def load_configuration() -> AppConfig:
         raise ValueError("RAG_RETRIEVAL_K must be at least 1.")
     if config.rag_final_k is not None and config.rag_final_k < 1:
         raise ValueError("RAG_FINAL_K must be at least 1.")
+    if config.tavily_search_depth not in {"basic", "advanced", "fast", "ultra-fast"}:
+        raise ValueError("TAVILY_SEARCH_DEPTH must be basic, advanced, fast, or ultra-fast.")
+    if config.tavily_max_results < 1:
+        raise ValueError("TAVILY_MAX_RESULTS must be at least 1.")
+    if config.tavily_max_iterations < 1:
+        raise ValueError("TAVILY_MAX_ITERATIONS must be at least 1.")
+    if config.tavily_freshness_days < 1:
+        raise ValueError("TAVILY_FRESHNESS_DAYS must be at least 1.")
     # Chunks must contain at least one character.
     if config.chunk_size < 1:
         raise ValueError("CHUNK_SIZE must be at least 1.")
@@ -950,6 +968,30 @@ def resolve_question_filters(
         filters["quarter"] = selected_quarter
     elif quarters:
         filters["quarter"] = list(dict.fromkeys(f"Q{quarter}" for quarter in quarters))
+    elif re.search(r"\bquarter(?:ly)?\b|\bearnings release\b|\bfinancial results\b", question, re.IGNORECASE):
+        # For an unspecified latest quarter, select the newest quarter that is
+        # actually present in indexed metadata. Never infer a period that is
+        # absent from the index, and never allow FY-only records to satisfy it.
+        quarterly_metadata = [
+            item for item in indexed_metadata
+            if str(item.get("quarter") or "").upper() in {"Q1", "Q2", "Q3", "Q4"}
+            and (not filters.get("company") or item.get("company") in (filters["company"] if isinstance(filters["company"], list) else [filters["company"]]))
+            and (not filters.get("ticker") or item.get("ticker") in (filters["ticker"] if isinstance(filters["ticker"], list) else [filters["ticker"]]))
+        ]
+        if quarterly_metadata:
+            def period_key(item: dict[str, Any]) -> tuple[int, int, str]:
+                year_match = re.search(r"(?:FY)?(\d{4})", str(item.get("fiscal_year") or ""), re.IGNORECASE)
+                quarter_match = re.search(r"Q([1-4])", str(item.get("quarter") or ""), re.IGNORECASE)
+                return (
+                    int(year_match.group(1)) if year_match else -1,
+                    int(quarter_match.group(1)) if quarter_match else -1,
+                    str(item.get("publication_date") or ""),
+                )
+
+            latest = max(quarterly_metadata, key=period_key)
+            if latest.get("fiscal_year"):
+                filters["fiscal_year"] = str(latest["fiscal_year"])
+            filters["quarter"] = str(latest["quarter"]).upper()
     if selected_document_type:
         filters["document_type"] = selected_document_type
     if selected_exchange:
@@ -1284,8 +1326,10 @@ def classify_financial_intent(
                     "zerodha. A company question can require rag and/or yahoo. A question "
                     "that combines owned holdings with company evidence can use rag, yahoo, "
                     "and zerodha. Select the minimum sources required.\n"
-                    "sources must be a non-empty list containing only rag, yahoo, and "
-                    "zerodha; names are normalized. Remove duplicates. Never invent tickers "
+                    "sources must be a non-empty list containing only rag, yahoo, zerodha, and web; "
+                    "use web for current external information, news, regulatory updates, or facts not likely to be in indexed filings. "
+                    "Never use web for personal portfolio questions unless another source is independently needed. "
+                    "names are normalized. Remove duplicates. Never invent tickers "
                     "and leave ticker blank unless clearly established. Output JSON only."
                 ),
             },
@@ -1309,7 +1353,7 @@ def classify_financial_intent(
         sources = []
         for source in raw_sources:
             normalized = str(source).strip().lower()
-            if normalized not in {"rag", "yahoo", "zerodha"}:
+            if normalized not in {"rag", "yahoo", "zerodha", "web"}:
                 raise ValueError(
                     "The intent classifier returned an unsupported source name."
                 )
@@ -1457,6 +1501,10 @@ def answer_with_financial_context(
                 "document": metadata.get("original_title", metadata.get("source")),
                 "document_type": metadata.get("document_type"),
                 "location": metadata.get("location"),
+                "evidence_role": metadata.get("evidence_role"),
+                "evidence_type": metadata.get("evidence_type"),
+                "domain": metadata.get("domain"),
+                "original_page_content": metadata.get("original_page_content", False),
                 "official_sources": references,
                 "evidence_text": str(evidence.get("text") or "")[:12000],
             }
@@ -1493,9 +1541,13 @@ Clearly distinguish:
 Use Python-provided returns and metrics rather than recalculating them. Explain revenue,
 profitability, and share-price trends only when the relevant figures are present. When both
 sources are present, compare them without implying that stock movements were caused by a
-reported result unless the evidence establishes that link. If one selected source failed,
-continue using the other and explicitly disclose the unavailable source. Format a table
-when the user requests one. Cite source labels and periods in the answer."""
+reported result unless the evidence establishes that link. Treat annual-report risk text as
+historical or supplementary unless its period and recency support a current claim. Separate
+quarterly financial performance from business-risk/news analysis. If quarterly evidence is
+missing, say so explicitly and do not answer that section from annual evidence alone. If one
+selected source failed, continue using the other and explicitly disclose the unavailable
+source. Format a table when the user requests one. Cite source labels, periods, publication
+dates, and actual URLs where supplied."""
 
     messages: list[dict[str, str]] = [{"role": "system", "content": system_prompt}]
     messages.extend(history[-8:])
@@ -2241,17 +2293,57 @@ def display_sources(sources: list[dict[str, str]]) -> None:
     with st.expander("Sources and retrieved excerpts"):
         # Show each source label followed by the matching excerpt.
         for source in sources:
-            st.markdown(f"**{source['label']}**")
+            if not isinstance(source, dict):
+                st.warning("A source record had an unexpected format and could not be displayed.")
+                continue
+            missing_fields = [field for field in ("label", "snippet") if not source.get(field)]
+            if missing_fields:
+                st.caption(
+                    "Source metadata incomplete; fallback fields used for: "
+                    + ", ".join(missing_fields)
+                )
+            label = str(
+                source.get("label")
+                or source.get("title")
+                or source.get("source_url")
+                or source.get("url")
+                or "Source"
+            )
+            snippet = str(source.get("snippet") or source.get("text") or "No excerpt available.")
+            st.markdown(f"**{label}**")
             references = source.get("source_references") or []
-            if not references and source.get("source_url"):
-                references = [{"exchange": "Official exchange", "source_url": source["source_url"]}]
+            source_url = source.get("source_url") or source.get("url") or ""
+            if not references and source_url:
+                references = [{"exchange": "Official exchange", "source_url": source_url}]
             for reference in references:
+                if not isinstance(reference, dict):
+                    st.warning("A source reference had an unexpected format and could not be displayed.")
+                    continue
                 source_url = reference.get("source_url", "")
                 if source_url and official_url(source_url):
                     st.markdown(
                         f"[Open {reference.get('exchange', 'official')} filing]({source_url})"
                     )
-            st.caption(source["snippet"])
+            st.caption(snippet)
+
+
+def _extract_graph_response(
+    graph_state: dict[str, Any],
+) -> tuple[str, list[dict[str, Any]], str | None, bool]:
+    """Normalize parent graph output before Streamlit performs rendering."""
+
+    result = graph_state.get("result") if isinstance(graph_state, dict) else None
+    result = result if isinstance(result, dict) else {}
+    answer_value = result.get("answer") or graph_state.get("answer")
+    if answer_value is None:
+        raise KeyError("result.answer")
+    sources = result.get("sources") or graph_state.get("sources") or []
+    return (
+        str(answer_value),
+        sources if isinstance(sources, list) else [],
+        result.get("image_path"),
+        bool(result.get("is_error", False)),
+    )
 
 
 def metadata_source_references(metadata: dict[str, Any]) -> list[dict[str, str]]:
@@ -2283,6 +2375,18 @@ def metadata_source_references(metadata: dict[str, Any]) -> list[dict[str, str]]
                 "publication_date": str(metadata.get("publication_date", "")),
                 "source_url": primary_url,
             },
+        )
+    web_url = str(metadata.get("url", ""))
+    if web_url.startswith(("http://", "https://")) and not any(
+        item.get("source_url") == web_url for item in references
+    ):
+        references.append(
+            {
+                "exchange": "Web source",
+                "title": str(metadata.get("title", metadata.get("source", ""))),
+                "publication_date": str(metadata.get("published_date", "")),
+                "source_url": web_url,
+            }
         )
     return references
 
@@ -2840,24 +2944,25 @@ def render_exchange_discovery(
 
 
 @st.cache_resource
-def _get_parent_orchestration_graph(_collection: Any, _config: AppConfig) -> Any:
+def _get_parent_orchestration_graph(_collection: Any, config: AppConfig) -> Any:
     """Cache the parent graph and its SQLite-backed conversation checkpointer."""
 
     from equitylens_graph import build_equitylens_graph, get_sqlite_checkpointer
     from rag_graph import build_rag_graph
     from yahoo_finance_graph import build_yahoo_finance_graph
     from zerodha_portfolio_graph import build_zerodha_portfolio_graph
+    from web_research_graph import build_web_research_graph
 
     database_path = Path(__file__).with_name("equitylens_checkpoints.sqlite")
     checkpointer_resource = get_sqlite_checkpointer(str(database_path))
     # Resolve Streamlit's cached model while this function runs on the script thread.
     # LangGraph may execute nodes on worker threads without Streamlit's session context.
-    embedding_model = load_embedding_model(_config.embedding_model)
+    embedding_model = load_embedding_model(config.embedding_model)
     return build_equitylens_graph(
         collection=_collection,
-        model_provider=lambda: get_openai_client(_config),
+        model_provider=lambda: get_openai_client(config),
         embedding_model_provider=lambda: embedding_model,
-        config=_config,
+        config=config,
         process_user_question=process_user_question,
         find_unmatched_filter_values=find_unmatched_filter_values,
         checkpointer=checkpointer_resource.checkpointer,
@@ -2868,12 +2973,17 @@ def _get_parent_orchestration_graph(_collection: Any, _config: AppConfig) -> Any
         rag_graph_builder=partial(
             build_rag_graph,
             retrieval_runner=retrieve_relevant_chunks,
-            rerank_runner=partial(rerank_retrieved_chunks, config=_config),
-            client_provider=lambda: get_openai_client(_config),
+            rerank_runner=partial(rerank_retrieved_chunks, config=config),
+            client_provider=lambda: get_openai_client(config),
             answer_runner=answer_with_rag,
         ),
         yahoo_graph_builder=build_yahoo_finance_graph,
         zerodha_graph_builder=build_zerodha_portfolio_graph,
+        web_research_graph_builder=partial(
+            build_web_research_graph,
+            model_provider=lambda: get_openai_client(config),
+            config=config,
+        ),
     )
 
 
@@ -3088,6 +3198,8 @@ def main() -> None:
 
         with st.chat_message("assistant"):
             with st.spinner("Searching presentations and preparing your response..."):
+                answer = ""
+                sources: list[dict[str, Any]] = []
                 try:
                     from langchain_core.messages import HumanMessage
                     from equitylens_graph import new_thread_id
@@ -3106,13 +3218,10 @@ def main() -> None:
                         },
                         config={"configurable": {"thread_id": thread_id}},
                     )
-                    result = graph_state.get("result") or {}
-                    answer = str(result.get("answer", "The question could not be processed."))
-                    sources = result.get("sources") or []
-                    image_path = result.get("image_path")
+                    answer, sources, image_path, result_is_error = _extract_graph_response(graph_state)
                     image_bytes = Path(image_path).read_bytes() if image_path else None
                     # Keep handled API problems visually distinct from successful answers.
-                    if result.get("is_error", False):
+                    if result_is_error:
                         st.error(answer)
                     else:
                         st.markdown(answer)
@@ -3152,12 +3261,18 @@ def main() -> None:
                     st.error(answer)
                 except Exception as error:
                     logging.exception("Unexpected error while processing a question")
-                    answer = (
-                        f"The question could not be processed ({type(error).__name__}). "
-                        "Try again or check the terminal for a local diagnostic."
-                    )
-                    sources = []
-                    st.error(answer)
+                    if answer:
+                        st.warning(
+                            "The response was generated, but some result rendering failed "
+                            f"({type(error).__name__}). Check the terminal for a local diagnostic."
+                        )
+                    else:
+                        answer = (
+                            f"The question could not be processed ({type(error).__name__}). "
+                            "Try again or check the terminal for a local diagnostic."
+                        )
+                        sources = []
+                        st.error(answer)
 
 
 # Run the web application only when this file is launched as the main script.

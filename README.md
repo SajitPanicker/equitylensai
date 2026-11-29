@@ -141,6 +141,12 @@ If the key is missing, the SDK is unavailable, the request times out, Cohere rat
 
 ## Question routing and graph architecture
 
+For current external information, the classifier can select the optional
+Tavily-backed `web` source. Its bounded agentic workflow is documented in
+[docs/tavily_web_research.md](docs/tavily_web_research.md); it can run alone or
+in parallel with filing RAG and Yahoo Finance. Personal portfolio questions
+continue to use Zerodha and are not routed to Tavily by default.
+
 The Streamlit chat invokes the parent graph in `equitylens_graph.py`, injecting the application's intent classifier, financial-analysis runner, image-routing helpers, and configured source subgraphs. The graph validates the returned source flags. `route_by_intent` is ordinary Python: LangGraph's `add_conditional_edges()` uses its `"rag"`, `"yahoo"`, or `"both"` result to choose the next node. The parent and RAG subgraph do not import the Streamlit application; the application wires retrieval, model-client, and answer helpers into the RAG subgraph.
 
 The parent invokes the question-time RAG subgraph in `rag_graph.py` to return retrieved filing evidence and the Yahoo Finance subgraph in `yahoo_finance_graph.py` to return structured, bounded market data. For financial questions, `financial_synthesis_node` sends the original question, recent conversation history, and only the selected source data to GPT-4o-mini for a grounded analysis. Yahoo Finance historical returns and available revenue/profit changes are calculated in Python and passed separately from source figures. If both sources are selected, LangGraph runs them in parallel and waits for both before synthesis; a failed source is disclosed while available evidence can still be used. Explicit image requests retain the existing image-generation path. Conversation messages are checkpointed in `equitylens_checkpoints.sqlite`, with a separate thread ID for each Streamlit session. This routing does not change filing ingestion, the ChromaDB collection, or the embedding model.

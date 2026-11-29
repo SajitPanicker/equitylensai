@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any, Callable, TypedDict
 
 from langgraph.graph import END, START, StateGraph
@@ -23,6 +24,8 @@ class RAGGraphState(TypedDict, total=False):
     is_error: bool
     processed_result: dict[str, Any]
     defer_answer: bool
+    quarterly_evidence_available: bool
+    quarterly_limitation: str | None
     image_bytes: bytes | None
 
 
@@ -94,13 +97,20 @@ def build_rag_graph(
             )
             return {"processed_result": result}
         filters = state.get("filters") or {}
+        quarterly_requested = bool(re.search(r"\bquarter(?:ly)?\b|\bQ[1-4]\b|earnings release|financial results", question, re.IGNORECASE))
+        quarterly_limitation: str | None = None
         try:
             retrieval_k = getattr(config, "rag_retrieval_k", None)
             if retrieval_k is None:
                 retrieval_k = config.top_k
-            matches = retrieval_runner(
-                question, collection, model, retrieval_k, filters=filters
-            )
+            if quarterly_requested and not filters.get("quarter"):
+                quarterly_filters = {**filters, "quarter": ["Q1", "Q2", "Q3", "Q4"]}
+                matches = retrieval_runner(question, collection, model, retrieval_k, filters=quarterly_filters)
+                if not matches:
+                    matches = retrieval_runner(question, collection, model, retrieval_k, filters=filters)
+                    quarterly_limitation = "No indexed quarterly filing matched; annual or undated documents are supplementary only."
+            else:
+                matches = retrieval_runner(question, collection, model, retrieval_k, filters=filters)
         except Exception as error:
             return {
                 "retrieved_chunks": [],
@@ -165,13 +175,22 @@ def build_rag_graph(
                 "retrieved_chunks": [],
                 "document_evidence": [],
                 "sources": [],
+                "quarterly_evidence_available": False,
+                "quarterly_limitation": quarterly_limitation,
                 "is_error": False,
             }
-        return {"retrieved_chunks": matches, "document_evidence": matches, "sources": [{
+        annotated_matches = []
+        for match in matches:
+            metadata = dict(match.get("metadata") or {})
+            is_quarter = str(metadata.get("quarter") or "").upper() in {"Q1", "Q2", "Q3", "Q4"}
+            if quarterly_requested:
+                metadata["evidence_role"] = "quarterly_result" if is_quarter else "supplementary_annual"
+            annotated_matches.append({**match, "metadata": metadata})
+        return {"retrieved_chunks": annotated_matches, "document_evidence": annotated_matches, "quarterly_evidence_available": any(item["metadata"].get("evidence_role") == "quarterly_result" for item in annotated_matches), "quarterly_limitation": quarterly_limitation, "sources": [{
             "label": _format_source_label(match["metadata"]),
             "snippet": match["text"][:600],
             "source_url": match["metadata"].get("source_url", ""),
-        } for match in matches]}
+        } for match in annotated_matches]}
 
     def answer_node(state: RAGGraphState) -> dict[str, Any]:
         processed_result = state.get("processed_result")

@@ -274,6 +274,7 @@ class EquityLensGraphTests(unittest.TestCase):
         self.assertEqual(route_by_intent({"use_rag": True, "use_yahoo_finance": True}), "both")
         self.assertEqual(route_by_intent({"use_rag": False, "use_yahoo_finance": False}), "rag")
         self.assertEqual(route_by_intent({"use_rag": "yes", "use_yahoo_finance": False}), "rag")
+        self.assertEqual(route_by_intent({"use_rag": True, "use_yahoo_finance": False, "use_web_research": True}), "rag_web")
 
     def test_parent_graph_updates_intent_state_and_routes_rag_only(self):
         with SqliteSaver.from_conn_string(str(self.database_path)) as saver:
@@ -708,6 +709,53 @@ class EquityLensConversationGraphTests(unittest.TestCase):
             image_path = Path(result["image_path"])
             self.assertEqual(image_path.read_bytes(), b"test-png-bytes")
             self.generated_images.append(image_path)
+
+    def test_display_sources_accepts_web_source_records_without_ui_aliases(self) -> None:
+        expander = Mock()
+        expander.__enter__ = Mock(return_value=expander)
+        expander.__exit__ = Mock(return_value=False)
+        source = {
+            "title": "Infosys Q2 FY2027 results",
+            "url": "https://www.nseindia.com/filing",
+            "published_date": "2026-10-23",
+            "text": "Revenue and operating margin were reported for Q2 FY2027.",
+        }
+        with patch.object(chatbot.st, "expander", return_value=expander), \
+                patch.object(chatbot.st, "markdown") as markdown, \
+                patch.object(chatbot.st, "caption"), \
+                patch.object(chatbot.st, "warning"):
+            chatbot.display_sources([source])
+
+        markdown.assert_any_call("**Infosys Q2 FY2027 results**")
+        markdown.assert_any_call("[Open Official exchange filing](https://www.nseindia.com/filing)")
+
+    def test_display_sources_keeps_generated_answer_independent_of_optional_source_fields(self) -> None:
+        source = {"title": "Web result", "url": "https://example.com", "text": "Evidence"}
+        expander = Mock()
+        expander.__enter__ = Mock(return_value=expander)
+        expander.__exit__ = Mock(return_value=False)
+        with patch.object(chatbot.st, "expander", return_value=expander), \
+                patch.object(chatbot.st, "markdown"), \
+                patch.object(chatbot.st, "caption"), \
+                patch.object(chatbot.st, "warning"):
+            chatbot.display_sources([source])
+
+    def test_graph_response_extraction_preserves_answer_and_source_urls(self) -> None:
+        answer, sources, image_path, is_error = chatbot._extract_graph_response({
+            "result": {
+                "answer": "Generated financial analysis",
+                "sources": [{"title": "Web result", "url": "https://example.com"}],
+                "is_error": False,
+            }
+        })
+        self.assertEqual(answer, "Generated financial analysis")
+        self.assertEqual(sources[0]["url"], "https://example.com")
+        self.assertIsNone(image_path)
+        self.assertFalse(is_error)
+
+    def test_graph_response_extraction_reports_missing_required_answer(self) -> None:
+        with self.assertRaisesRegex(KeyError, "result.answer"):
+            chatbot._extract_graph_response({"result": {"sources": []}})
 
 
 if __name__ == "__main__":
