@@ -12,7 +12,12 @@ from langchain_core.messages import HumanMessage
 from langgraph.checkpoint.sqlite import SqliteSaver
 
 import stock_rag_chatbot as chatbot
-from equitylens_graph import build_equitylens_graph, new_thread_id, route_by_intent
+from equitylens_graph import (
+    build_equitylens_graph,
+    new_thread_id,
+    requires_web_research,
+    route_by_intent,
+)
 from rag_graph import build_rag_graph
 
 
@@ -69,6 +74,11 @@ class EquityLensGraphTests(unittest.TestCase):
 
     def tearDown(self):
         self.temporary_directory.cleanup()
+
+    def test_latest_announcement_requires_web_research(self):
+        self.assertTrue(requires_web_research("Find the latest Laurus Labs announcement"))
+        self.assertTrue(requires_web_research("Search the web for current Infosys news"))
+        self.assertFalse(requires_web_research("Explain the FY2025 annual report"))
 
     @staticmethod
     def classification(analysis_type):
@@ -623,6 +633,50 @@ class EquityLensConversationGraphTests(unittest.TestCase):
         )
         self.assertEqual(second_result["answer"], "Answer to: How did it compare?")
         self.assertEqual(self.unmatched_filter_calls, [filters, filters])
+
+    def test_multiple_exchanges_append_and_restore_from_sqlite(self) -> None:
+        thread_id = new_thread_id()
+        questions = ["First question", "Second question", "Third question"]
+
+        for question in questions:
+            self.invoke(thread_id, question)
+
+        state = self.graph.get_state({"configurable": {"thread_id": thread_id}}).values
+        messages = state["messages"]
+        self.assertEqual(
+            [(message.type, message.content) for message in messages],
+            [
+                (role, content)
+                for question in questions
+                for role, content in (
+                    ("human", question),
+                    ("ai", f"Answer to: {question}"),
+                )
+            ],
+        )
+
+        # Reopening the SQLite-backed saver must restore the complete conversation.
+        self.context_manager.__exit__(None, None, None)
+        self.context_manager, self.checkpointer = self.open_checkpointer()
+        self.graph = self.build_graph()
+        restored = self.graph.get_state(
+            {"configurable": {"thread_id": thread_id}}
+        ).values
+
+        self.assertEqual(
+            [(message.type, message.content) for message in restored["messages"]],
+            [(message.type, message.content) for message in messages],
+        )
+
+    def test_same_thread_retrieval_does_not_duplicate_existing_messages(self) -> None:
+        thread_id = new_thread_id()
+        self.invoke(thread_id, "A question")
+
+        first_read = self.graph.get_state({"configurable": {"thread_id": thread_id}}).values
+        second_read = self.graph.get_state({"configurable": {"thread_id": thread_id}}).values
+
+        self.assertEqual(first_read["messages"], second_read["messages"])
+        self.assertEqual(len(second_read["messages"]), 2)
 
     def test_no_indexed_documents_skips_question_processor(self) -> None:
         self.collection.document_count = 0

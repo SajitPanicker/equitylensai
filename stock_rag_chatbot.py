@@ -3202,13 +3202,6 @@ def main() -> None:
                 sources: list[dict[str, Any]] = []
                 try:
                     from langchain_core.messages import HumanMessage
-                    from equitylens_graph import new_thread_id
-
-                    # Keep one stable thread ID per Streamlit session so the parent
-                    # graph's SQLite checkpoint stores this conversation independently.
-                    if "equitylens_thread_id" not in st.session_state:
-                        st.session_state.equitylens_thread_id = new_thread_id()
-                    thread_id = st.session_state.equitylens_thread_id
                     parent_graph = _get_parent_orchestration_graph(collection, config)
                     graph_state = parent_graph.invoke(
                         {
@@ -3216,7 +3209,9 @@ def main() -> None:
                             "filters": question_filters,
                             "messages": [HumanMessage(content=question)],
                         },
-                        config={"configurable": {"thread_id": thread_id}},
+                        # Use the same thread that drives history retrieval above.
+                        # This keeps both operations on the same SQLite checkpoint.
+                        config=graph_config,
                     )
                     answer, sources, image_path, result_is_error = _extract_graph_response(graph_state)
                     image_bytes = Path(image_path).read_bytes() if image_path else None
