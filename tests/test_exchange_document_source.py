@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 import requests
 
 from exchange_document_source import (
+    ALLOWED_HOSTS,
     BSE_API_URL,
     DOCUMENT_CATEGORIES,
     NSE_API_URL,
@@ -125,7 +126,7 @@ class ExchangeDocumentSourceTests(unittest.TestCase):
             "desc": "Financial Results",
             "attchmntText": "Financial results for Q1 FY2026",
             "an_dt": "04-Nov-2026 20:26:34",
-            "attchmntFile": "https://nsearchives.nseindia.com/corporate/infosys.pdf",
+            "attchmntFile": "https://nsearchives.nseindia.in/corporate/infosys.pdf",
             "seq_id": "12345",
         }
         adapter = NSEAdapter(min_interval=0)
@@ -162,14 +163,14 @@ class ExchangeDocumentSourceTests(unittest.TestCase):
                 "sm_name": "Infosys Limited",
                 "desc": "Investor Presentation",
                 "attchmntText": "Q1 FY2026 investor presentation",
-                "attchmntFile": "https://nsearchives.nseindia.com/infy.pptx",
+                "attchmntFile": "https://nsearchives.nseindia.in/infy.pptx",
             },
             {
                 "symbol": "INFY",
                 "sm_name": "Infosys Limited",
                 "desc": "Financial Results",
                 "attchmntText": "Q1 FY2026 financial results",
-                "attchmntFile": "https://nsearchives.nseindia.com/infy.pdf",
+                "attchmntFile": "https://nsearchives.nseindia.in/infy.pdf",
             },
         ]
         adapter = NSEAdapter(min_interval=0)
@@ -195,7 +196,7 @@ class ExchangeDocumentSourceTests(unittest.TestCase):
             "toYr": "2026",
             "submission_type": "Revised",
             "broadcast_dttm": "30-MAY-2026 20:04:13",
-            "fileName": "https://nsearchives.nseindia.com/annual_reports/INFY_FY2026.pdf",
+            "fileName": "https://nsearchives.nseindia.in/annual_reports/INFY_FY2026.pdf",
             "attFileSize": "8.57 MB",
         }
         adapter = NSEAdapter(min_interval=0)
@@ -237,7 +238,7 @@ class ExchangeDocumentSourceTests(unittest.TestCase):
             "audited": "Audited",
             "consolidated": "Consolidated",
             "seqNumber": "1189815",
-            "xbrl": "https://nsearchives.nseindia.com/corporate/xbrl/result.xml",
+            "xbrl": "https://nsearchives.nseindia.in/corporate/xbrl/result.xml",
             "resultDetailedDataLink": None,
         }
         adapter = NSEAdapter(min_interval=0)
@@ -310,6 +311,21 @@ class ExchangeDocumentSourceTests(unittest.TestCase):
         self.assertEqual(caught.exception.search_url, adapter.search_url)
         adapter.session.get.assert_called_once()
 
+    def test_bse_redirect_then_403_surfaces_official_search_fallback(self):
+        adapter = BSEAdapter(min_interval=0)
+        redirect = response(BSE_API_URL, status=301)
+        redirect.is_redirect = True
+        redirect.headers = {"location": "https://www.bseindia.com/members/showinterest.aspx"}
+        denied = response("https://www.bseindia.com/members/showinterest.aspx", status=403)
+        adapter.session.get = Mock(side_effect=[redirect, denied])
+
+        with self.assertRaises(ExchangeUnavailable) as caught:
+            adapter.search("500209", date(2026, 1, 1), date(2026, 1, 2))
+
+        self.assertIn("HTTP 403", str(caught.exception))
+        self.assertEqual(caught.exception.search_url, adapter.search_url)
+        self.assertEqual(adapter.session.get.call_count, 2)
+
     def test_bse_result_normalization_preserves_original_category_and_url(self):
         record = BSEAdapter._record(
             {
@@ -358,6 +374,39 @@ class ExchangeDocumentSourceTests(unittest.TestCase):
 
         adapter.session.get.assert_called_once()
 
+    def test_approved_nse_com_to_in_redirect_and_multiple_hops_are_followed(self):
+        adapter = NSEAdapter(min_interval=0)
+        first = response("https://www.nseindia.com/api/corporate-announcements", status=301)
+        first.is_redirect = True
+        first.headers = {"location": "https://www.nseindia.in/api/corporate-announcements"}
+        second = response("https://www.nseindia.in/api/corporate-announcements", status=302)
+        second.is_redirect = True
+        second.headers = {"location": "https://nsearchives.nseindia.in/corporate/announcements.json"}
+        final = response("https://nsearchives.nseindia.in/corporate/announcements.json", payload=[])
+        adapter.session.get = Mock(side_effect=[first, second, final])
+
+        result = adapter._get("https://www.nseindia.com/api/corporate-announcements")
+
+        self.assertIs(result, final)
+        self.assertEqual(adapter.session.get.call_count, 3)
+        self.assertEqual(adapter.session.get.call_args_list[1].args[0], "https://www.nseindia.in/api/corporate-announcements")
+        self.assertEqual(adapter.session.get.call_args_list[2].args[0], "https://nsearchives.nseindia.in/corporate/announcements.json")
+
+    def test_redirect_limit_is_enforced_for_approved_hosts(self):
+        adapter = NSEAdapter(min_interval=0)
+        redirects = []
+        for index in range(7):
+            redirect = response(f"https://www.nseindia.in/hop-{index}", status=302)
+            redirect.is_redirect = True
+            redirect.headers = {"location": f"https://www.nseindia.in/hop-{index + 1}"}
+            redirects.append(redirect)
+        adapter.session.get = Mock(side_effect=redirects)
+
+        with self.assertRaisesRegex(ExchangeSourceError, "redirect count"):
+            adapter._get("https://www.nseindia.com/start")
+
+        self.assertEqual(adapter.session.get.call_count, 6)
+
     def test_rate_limit_retries_are_bounded(self):
         adapter = NSEAdapter(min_interval=0)
         limited = response(NSE_API_URL, status=429)
@@ -372,9 +421,18 @@ class ExchangeDocumentSourceTests(unittest.TestCase):
 
     def test_invalid_or_non_official_urls_are_rejected(self):
         self.assertTrue(official_url("https://www.nseindia.com/path"))
+        self.assertTrue(official_url("https://www.nseindia.in/path"))
+        self.assertTrue(official_url("https://nsearchives.nseindia.in/path"))
         self.assertFalse(official_url("http://www.nseindia.com/path"))
+        self.assertFalse(official_url("https://nseindia.in/path"))
+        self.assertFalse(official_url("https://www.nseindia.in.attacker.invalid/path"))
+        self.assertFalse(official_url("https://nsearchives.nseindia.in.attacker.invalid/path"))
         self.assertFalse(official_url("https://nseindia.com.attacker.invalid/path"))
         self.assertFalse(official_url("https://user@www.nseindia.com/path"))
+        self.assertIn("www.nseindia.com", ALLOWED_HOSTS)
+        self.assertIn("www.nseindia.in", ALLOWED_HOSTS)
+        self.assertIn("nsearchives.nseindia.com", ALLOWED_HOSTS)
+        self.assertIn("nsearchives.nseindia.in", ALLOWED_HOSTS)
 
         with self.assertRaises(ExchangeSourceError):
             NSEAdapter._record(
@@ -393,7 +451,7 @@ class ExchangeDocumentSourceTests(unittest.TestCase):
             title="Annual Report FY2026",
             original_category="Annual Report",
             publication_date="2026-11-04",
-            source_url="https://nsearchives.nseindia.com/corporate/report.pdf",
+            source_url="https://nsearchives.nseindia.in/corporate/report.pdf",
             fiscal_year="FY2026",
         )
         adapter = NSEAdapter(min_interval=0)
@@ -424,7 +482,7 @@ class ExchangeDocumentSourceTests(unittest.TestCase):
             title="Filing",
             original_category="Other",
             publication_date="",
-            source_url="https://nsearchives.nseindia.com/corporate/file.pdf",
+            source_url="https://nsearchives.nseindia.in/corporate/file.pdf",
         )
         adapter = NSEAdapter(min_interval=0)
         adapter.session.get = Mock(
@@ -447,7 +505,7 @@ class ExchangeDocumentSourceTests(unittest.TestCase):
             title="Annual report",
             original_category="Annual Report",
             publication_date="2026-11-04",
-            source_url="https://nsearchives.nseindia.com/corporate/report.pdf",
+            source_url="https://nsearchives.nseindia.in/corporate/report.pdf",
         )
         with tempfile.TemporaryDirectory() as temporary_directory:
             cache_path = Path(temporary_directory) / "search.json"

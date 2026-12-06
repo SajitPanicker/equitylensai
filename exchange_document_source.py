@@ -16,16 +16,16 @@ from urllib.parse import urljoin, urlparse
 import requests
 
 
-NSE_SEARCH_URL = "https://www.nseindia.com/companies-listing/corporate-filings-announcements"
-NSE_RESULTS_URL = "https://www.nseindia.com/companies-listing/corporate-filings-financial-results"
-NSE_ANNUAL_REPORTS_URL = "https://www.nseindia.com/companies-listing/corporate-filings-annual-reports"
-NSE_SHAREHOLDING_URL = "https://www.nseindia.com/companies-listing/corporate-filings-shareholding-pattern"
-NSE_GOVERNANCE_URL = "https://www.nseindia.com/companies-listing/corporate-filings-governance"
-NSE_BOARD_MEETINGS_URL = "https://www.nseindia.com/companies-listing/corporate-filings-board-meetings"
-NSE_API_URL = "https://www.nseindia.com/api/corporate-announcements"
-NSE_COMPANY_API_URL = "https://www.nseindia.com/api/equity-metainfo"
-NSE_ANNUAL_REPORTS_API_URL = "https://www.nseindia.com/api/annual-reports"
-NSE_FINANCIAL_RESULTS_API_URL = "https://www.nseindia.com/api/corporates-financial-results"
+NSE_SEARCH_URL = "https://www.nseindia.in/companies-listing/corporate-filings-announcements"
+NSE_RESULTS_URL = "https://www.nseindia.in/companies-listing/corporate-filings-financial-results"
+NSE_ANNUAL_REPORTS_URL = "https://www.nseindia.in/companies-listing/corporate-filings-annual-reports"
+NSE_SHAREHOLDING_URL = "https://www.nseindia.in/companies-listing/corporate-filings-shareholding-pattern"
+NSE_GOVERNANCE_URL = "https://www.nseindia.in/companies-listing/corporate-filings-governance"
+NSE_BOARD_MEETINGS_URL = "https://www.nseindia.in/companies-listing/corporate-filings-board-meetings"
+NSE_API_URL = "https://www.nseindia.in/api/corporate-announcements"
+NSE_COMPANY_API_URL = "https://www.nseindia.in/api/equity-metainfo"
+NSE_ANNUAL_REPORTS_API_URL = "https://www.nseindia.in/api/annual-reports"
+NSE_FINANCIAL_RESULTS_API_URL = "https://www.nseindia.in/api/corporates-financial-results"
 BSE_SEARCH_URL = "https://www.bseindia.com/corporates/ann"
 BSE_RESULTS_URL = "https://www.bseindia.com/corporates/Comp_ResultsNew"
 BSE_API_URL = "https://api.bseindia.com/BseIndiaAPI/api/AnnSubCategoryGetData/w"
@@ -35,7 +35,9 @@ MAX_SEARCH_RESULTS = 500
 SUPPORTED_FORMATS = {".pdf", ".pptx"}
 ALLOWED_HOSTS = {
     "www.nseindia.com",
+    "www.nseindia.in",
     "nsearchives.nseindia.com",
+    "nsearchives.nseindia.in",
     "www.bseindia.com",
     "api.bseindia.com",
 }
