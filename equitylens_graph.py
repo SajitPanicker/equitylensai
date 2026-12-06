@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import tempfile
 import uuid
+import re
 from pathlib import Path
 from typing import Annotated, Any, Callable, TypedDict
 
@@ -131,6 +132,20 @@ def route_by_intent(state: EquityLensState) -> str:
     return "rag"
 
 
+def requires_web_research(question: str) -> bool:
+    """Return whether the wording requires current external web evidence."""
+
+    return bool(
+        re.search(
+            r"\b(?:latest|recent|current)\b[^\n.!?]{0,80}\b(?:announcement|news|update)s?\b"
+            r"|\bsearch\s+(?:the\s+)?web\b"
+            r"|\b(?:news|announcement|update)s?\s+(?:about|for|from)\b",
+            question,
+            re.IGNORECASE,
+        )
+    )
+
+
 def build_equitylens_graph(
     *,
     collection: Any,
@@ -241,6 +256,8 @@ def build_equitylens_graph(
             ))
             if not normalized_sources:
                 raise ValueError("The classifier returned no supported sources.")
+            if requires_web_research(question) and "web" not in normalized_sources:
+                normalized_sources.append("web")
             use_rag = "rag" in normalized_sources
             use_yahoo_finance = "yahoo" in normalized_sources
             use_zerodha = "zerodha" in normalized_sources
@@ -258,14 +275,15 @@ def build_equitylens_graph(
             }
         except Exception as error:
             # A classifier failure must not stop research; use the filing workflow and disclose it.
+            use_web = requires_web_research(question)
             return {
                 "company_name": "",
                 "ticker": "",
-                "analysis_type": "rag",
+                "analysis_type": "rag+web" if use_web else "rag",
                 "use_rag": True,
                 "use_yahoo_finance": False,
                 "use_zerodha": False,
-                "use_web_research": False,
+                "use_web_research": use_web,
                 "classification_reason": "Intent classification failed; safely routing to RAG.",
                 "classification_error": f"{type(error).__name__}: {error}",
             }

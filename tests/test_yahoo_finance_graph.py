@@ -10,6 +10,7 @@ from yahoo_finance_source import (
     _financial_trend_changes,
     _historical_returns,
     fetch_yahoo_finance_data,
+    resolve_ticker,
 )
 
 
@@ -39,6 +40,10 @@ class FakeIncomeStatement:
 
 
 class YahooFinanceGraphTests(unittest.TestCase):
+    def test_company_style_nse_ticker_is_normalized(self):
+        self.assertEqual(resolve_ticker("Laurus Labs", "Laurus Labs.NS"), "LAURUSLABS.NS")
+        self.assertEqual(resolve_ticker("Laurus Labs", "NS"), "LAURUSLABS.NS")
+
     def test_graph_returns_structured_market_data_for_parent_synthesis(self):
         market_data = {
             "company_name": "Infosys",

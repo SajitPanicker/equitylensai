@@ -170,6 +170,9 @@ def plan_queries(
         queries.append(
             f"{context} recent business risks announcements financial news published within the last {freshness_days} days as of {as_of}".strip()
         )
+        queries.append(
+            f"{context} latest announcement official NSE BSE investor relations as of {as_of}".strip()
+        )
     if not queries:
         queries.append(f"{context} {question} as of {as_of}".strip())
     if refined and gaps:

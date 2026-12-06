@@ -32,6 +32,8 @@ INDIAN_COMPANY_TICKERS: dict[str, str] = {
     "wipro": "WIPRO.NS",
     "ltimindtree": "LTIM.NS",
     "ltimindtree limited": "LTIM.NS",
+    "laurus labs": "LAURUSLABS.NS",
+    "laurus labs limited": "LAURUSLABS.NS",
 }
 
 
@@ -57,10 +59,20 @@ def resolve_ticker(company_name: str, ticker: str | None = None) -> str:
     """Resolve a company to a validated ticker without letting the LLM invent symbols."""
 
     if ticker:
-        clean_ticker = ticker.strip().upper()
-        if clean_ticker.endswith(".NS") or clean_ticker.endswith(".BO"):
-            return clean_ticker
-        return f"{clean_ticker}.NS"
+        clean_ticker = " ".join(ticker.strip().upper().split())
+        exchange = ".BO" if clean_ticker.endswith(".BO") else ".NS"
+        base = clean_ticker[:-3].strip() if clean_ticker.endswith(exchange) else clean_ticker
+        # ``NS``/``NSE`` and ``BO``/``BSE`` are exchange labels, not symbols.
+        # Classifiers sometimes return the suffix from an input such as
+        # ``LAURUSLABS.NS``; do not turn that mistake into ``NS.NS``.
+        if base not in {"NS", "NSE", "BO", "BSE"}:
+            normalized_base = _normalize_company_name(base)
+            mapped = INDIAN_COMPANY_TICKERS.get(normalized_base)
+            if mapped:
+                return mapped[:-3] + exchange
+            if clean_ticker.endswith(".NS") or clean_ticker.endswith(".BO"):
+                return clean_ticker.replace(" ", "")
+            return f"{clean_ticker}.NS".replace(" ", "")
 
     normalized = _normalize_company_name(company_name)
     if not normalized:

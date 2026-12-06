@@ -102,6 +102,15 @@ class WebResearchGraphTests(unittest.TestCase):
             },
         )
 
+    def test_announcement_queries_target_official_sources(self):
+        queries = plan_queries(
+            "Find the latest Laurus Labs announcement",
+            "Laurus Labs",
+            "LAURUSLABS.NS",
+            current_date=date(2026, 12, 6),
+        )
+        self.assertTrue(any("official NSE BSE investor relations" in query for query in queries))
+
     def test_successful_research_and_sources(self):
         source = FakeSource()
         result = build_web_research_graph(search_source=source, max_iterations=3).invoke({"question": "latest results", "company_name": "Infosys", "ticker": "INFY"})
